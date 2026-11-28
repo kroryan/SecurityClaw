@@ -153,6 +153,16 @@ Launches both the background scheduler **and** the web API server:
 - **API**: `http://localhost:7799` (FastAPI REST service)
 - **Scheduler**: Runs anomaly detection and memory building in background
 
+#### Access control
+
+The service listens on `127.0.0.1` by default and every `/api/*` route requires an operator token:
+
+- On first start a random token is generated in `data/api_token` (or set `SECURITYCLAW_API_TOKEN`, at least 24 characters).
+- The console prints `http://127.0.0.1:7799/#token=...`. Opening it signs the browser in with an HttpOnly, SameSite=Strict cookie. The token sits in the URL fragment, so it never reaches server logs. Without that link the UI asks for the token.
+- Scripts can send `Authorization: Bearer <token>`.
+- Requests whose `Host` header is not allowed are rejected, which blocks DNS rebinding. If you deliberately expose the service (`--host 0.0.0.0`, ideally behind a TLS reverse proxy), list the names it is reached by in `SECURITYCLAW_ALLOWED_HOSTS` and any extra UI origins in `SECURITYCLAW_ALLOWED_ORIGINS`.
+- `SECURITYCLAW_PROTECTED_IPS` (comma-separated IPs/CIDRs: gateway, DNS, domain controllers...) can never be blocked by `endpoint_response`.
+
 For API-only mode (no scheduler):
 ```bash
 SECURITYCLAW_API_ONLY=1 .venv/bin/python main.py service

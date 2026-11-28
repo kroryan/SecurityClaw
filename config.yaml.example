@@ -15,7 +15,11 @@ db:
   anomaly_index: securityclaw-anomalies
   logs_index: logstash-*
   use_ssl: true
-  verify_certs: false
+  # Keep certificate verification on. For a self-signed cluster point ca_certs at
+  # its CA bundle (or DB_CA_CERTS in .env). Set verify_certs: false only in an
+  # isolated lab: without it telemetry and credentials can be intercepted.
+  verify_certs: true
+  ca_certs: ""
   # Credentials loaded from .env: DB_USERNAME, DB_PASSWORD
 llm:
   # ollama | openai | chatgpt | openai_compatible | anthropic | claude_api |

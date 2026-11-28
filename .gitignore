@@ -12,6 +12,7 @@ guia.md
 *.sln.docstates
 .env
 config.yaml
+.venv/
 data/agent_memory.json
 data/.startup_complete
 data/graph_enrichment_cache.json

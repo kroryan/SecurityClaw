@@ -137,7 +137,16 @@ def test_linux_process_collection_tolerates_unreadable_executable(monkeypatch, t
     assert result["processes"][0]["command"] == "worker --safe"
 
 
+def _fake_process(monkeypatch, name="worker", start="2026-01-01T00:00:00Z"):
+    monkeypatch.setattr(
+        endpoint_response,
+        "_process_identity",
+        lambda pid: {"name": name, "start": start, "path": None},
+    )
+
+
 def test_endpoint_action_requires_exact_operator_authorization(monkeypatch):
+    _fake_process(monkeypatch)
     executed = []
     monkeypatch.setattr(
         endpoint_response,
@@ -160,10 +169,14 @@ def test_endpoint_action_requires_exact_operator_authorization(monkeypatch):
         "operator_message": request["confirmation"],
     })
     assert result["status"] == "ok"
-    assert executed == [("terminate_process", {"pid": 4242})]
+    assert executed == [(
+        "terminate_process",
+        {"pid": 4242, "process_name": "worker", "process_start": "2026-01-01T00:00:00Z"},
+    )]
 
 
 def test_endpoint_action_rejects_token_not_echoed_by_current_operator(monkeypatch):
+    _fake_process(monkeypatch)
     monkeypatch.setattr(
         endpoint_response,
         "_execute",

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import Any, Optional
 from datetime import datetime, timezone
@@ -133,16 +134,32 @@ class OpenSearchConnector(BaseDBConnector):
         host = self.cfg.get("db", "host", default="localhost")
         port = int(self.cfg.get("db", "port", default=9200))
         use_ssl = self.cfg.get("db", "use_ssl", default=False)
-        verify = self.cfg.get("db", "verify_certs", default=False)
+        verify = bool(self.cfg.get("db", "verify_certs", default=True))
+        ca_certs = self.cfg.get("db", "ca_certs", default="") or os.getenv("DB_CA_CERTS", "")
         user = self.cfg.get("db", "username", default="")
         password = self.cfg.get("db", "password", default="")
+
+        if use_ssl and not verify:
+            logger.warning(
+                "[db_connector] TLS certificate verification is DISABLED for %s:%s. "
+                "Telemetry and credentials can be intercepted or forged; set "
+                "db.verify_certs: true and db.ca_certs to your CA bundle.",
+                host, port,
+            )
+        elif not use_ssl and str(host) not in {"localhost", "127.0.0.1", "::1"}:
+            logger.warning(
+                "[db_connector] Connecting to remote search cluster %s:%s without TLS.",
+                host, port,
+            )
 
         conn_args = dict(
             hosts=[{"host": host, "port": port}],
             use_ssl=use_ssl,
             verify_certs=verify,
-            ssl_show_warn=False,
+            ssl_show_warn=not verify,
         )
+        if use_ssl and verify and ca_certs:
+            conn_args["ca_certs"] = str(ca_certs)
         if user and password:
             conn_args["http_auth"] = (user, password)
 

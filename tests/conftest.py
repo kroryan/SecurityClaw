@@ -18,6 +18,17 @@ from tests.data_generator import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _api_auth_test_mode(monkeypatch):
+    """Most API tests exercise routes, not authentication.
+
+    Authentication itself is covered in tests/test_api_security.py, which
+    re-enables it explicitly.
+    """
+    monkeypatch.setenv("SECURITYCLAW_API_AUTH", "disabled")
+    monkeypatch.setenv("SECURITYCLAW_ALLOWED_HOSTS", "test,testserver")
+
+
 @pytest.fixture
 def mock_db() -> MockDBConnector:
     return MockDBConnector()

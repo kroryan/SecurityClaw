@@ -6,9 +6,11 @@ services:
     working_dir: /app
     volumes:
       - .:/app
+    # Published on loopback only. To reach the UI from other machines, put a
+    # TLS reverse proxy in front and set SECURITYCLAW_ALLOWED_HOSTS.
     ports:
-      - "7799:7799"
-      - "5173:5173"
+      - "127.0.0.1:7799:7799"
+      - "127.0.0.1:5173:5173"
     command: >
       bash -c "
         pip install -r requirements.txt &&
@@ -22,6 +24,8 @@ services:
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-}
       - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-}
+      - SECURITYCLAW_API_TOKEN=${SECURITYCLAW_API_TOKEN:-}
+      - SECURITYCLAW_ALLOWED_HOSTS=${SECURITYCLAW_ALLOWED_HOSTS:-}
 
   web:
     image: node:20

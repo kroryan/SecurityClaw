@@ -365,8 +365,24 @@ class CLIProvider(RemoteChatProvider):
 
     def chat(self, messages, *, temperature=None, max_tokens=None) -> str:
         prompt = "\n\n".join(f"{item.get('role', 'user').upper()}: {item.get('content', '')}" for item in messages)
-        args = [self.executable, "exec", "--skip-git-repo-check", prompt] if self.command == "codex" else [self.executable, "--print", prompt]
-        completed = subprocess.run(args, capture_output=True, text=True, timeout=self.timeout, check=True)
+        # The prompt carries untrusted telemetry, so it is sent on stdin (no
+        # command-line length limit, not visible in the process list) and the
+        # agent CLIs run without tools: a prompt injection hidden in a log line
+        # must not be able to read files, run commands or write to disk.
+        if self.command == "codex":
+            args = [self.executable, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"]
+        else:
+            args = [self.executable, "--print", "--tools", "", "--permission-mode", "default"]
+        completed = subprocess.run(
+            args,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=self.timeout,
+            check=True,
+        )
         return completed.stdout.strip()
 
 

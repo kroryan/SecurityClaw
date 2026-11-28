@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import queue as sync_queue
 import re
@@ -15,9 +16,9 @@ from typing import Any
 import uvicorn
 import yaml
 from dotenv import dotenv_values, load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -36,6 +37,7 @@ from core.chat_router.logic import (
     run_graph,
 )
 from web.api.service import SecurityClawService
+from web.api import auth as api_auth
 
 ROOT = Path(__file__).resolve().parents[2]
 WEB_ROOT = ROOT / "web"
@@ -45,8 +47,26 @@ ENV_PATH = ROOT / ".env"
 SKILLS_DIR = ROOT / "skills"
 
 load_dotenv(ENV_PATH)
+logger = logging.getLogger(__name__)
 
 SECRET_NAME_RE = re.compile(r"(password|secret|token|api[_-]?key|client[_-]?secret|license[_-]?key)", re.IGNORECASE)
+# config.yaml contains non-secret keys such as llm.max_tokens, so its matcher
+# only treats a key as secret when the sensitive word is the key's last part.
+CONFIG_SECRET_KEY_RE = re.compile(
+    r"(^|[_-])(password|passwd|secret|api[_-]?key|token|auth[_-]?token|access[_-]?token|license[_-]?key|private[_-]?key)$",
+    re.IGNORECASE,
+)
+MASK = "••••••••"
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+# Variables that change how the interpreter or child processes load code must
+# never be writable from the web UI.
+FORBIDDEN_ENV_KEYS = frozenset({
+    "PATH", "PATHEXT", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "LD_PRELOAD",
+    "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "COMSPEC",
+    "NODE_OPTIONS", "SECURITYCLAW_API_TOKEN", "SECURITYCLAW_API_AUTH",
+    "SECURITYCLAW_ALLOWED_HOSTS", "SECURITYCLAW_ALLOWED_ORIGINS",
+})
+_YAML_SCALAR_LINE_RE = re.compile(r"^(?P<indent>\s*)(?P<key>[A-Za-z0-9_.-]+)\s*:(?P<sep>\s+)(?P<value>[^#\s][^#]*?)(?P<tail>\s+#.*)?$")
 
 CONFIG_FIELD_DEFINITIONS = [
     {"path": "agent.log_level", "section": "Agent", "label": "Log level", "type": "select", "options": ["DEBUG", "INFO", "WARNING", "ERROR"], "default": "INFO", "description": "Runtime logging detail."},
@@ -56,7 +76,7 @@ CONFIG_FIELD_DEFINITIONS = [
     {"path": "db.port", "section": "Data source", "label": "Port", "type": "number", "min": 1, "max": 65535, "default": 9200},
     {"path": "db.logs_index", "section": "Data source", "label": "Logs index", "type": "text", "default": "logstash-*"},
     {"path": "db.use_ssl", "section": "Data source", "label": "Use TLS", "type": "boolean", "default": False},
-    {"path": "db.verify_certs", "section": "Data source", "label": "Verify certificates", "type": "boolean", "default": False},
+    {"path": "db.verify_certs", "section": "Data source", "label": "Verify certificates", "type": "boolean", "default": True},
     {"path": "llm.provider", "section": "Language model", "label": "Provider", "type": "select", "options": ["ollama", "openai", "chatgpt", "openai_compatible", "anthropic", "claude_api", "codex_cli", "claude_cli"], "default": "ollama", "description": "Credentials and remote endpoints remain in .env."},
     {"path": "llm.ollama_base_url", "section": "Language model", "label": "Ollama URL", "type": "text", "providers": ["ollama"], "default": "http://localhost:11434"},
     {"path": "llm.ollama_model", "section": "Language model", "label": "Ollama chat model", "type": "text", "providers": ["ollama"], "default": "llama3"},
@@ -139,13 +159,17 @@ def _extract_highlights(response: str) -> dict[str, list[dict[str, Any]]]:
 
 def _validate_conversation_id(conversation_id: str) -> None:
     """Validate conversation_id contains only safe characters; raise HTTPException if invalid."""
-    if not conversation_id or not all(c.isalnum() or c in '-_' for c in conversation_id):
+    if (
+        not conversation_id
+        or len(conversation_id) > 128
+        or not all(c.isascii() and (c.isalnum() or c in '-_') for c in conversation_id)
+    ):
         raise HTTPException(status_code=400, detail="Invalid conversation ID format")
 
 
 def _validate_skill_name(skill_name: str) -> None:
     """Validate skill_name contains only safe characters; raise HTTPException if invalid."""
-    if not skill_name or not all(c.isalnum() or c == '_' for c in skill_name):
+    if not skill_name or len(skill_name) > 128 or not all(c.isascii() and (c.isalnum() or c == '_') for c in skill_name):
         raise HTTPException(status_code=400, detail="Invalid skill name format")
 
 
@@ -153,8 +177,66 @@ def _mask_value(name: str, value: str | None) -> str:
     if not value:
         return ""
     if SECRET_NAME_RE.search(name):
-        return "••••••••"
+        return MASK
     return value
+
+
+def _yaml_secret_lines(text: str):
+    """Yield (line_index, dotted_path, match) for secret-looking scalar YAML lines."""
+    stack: list[tuple[int, str]] = []
+    for index, line in enumerate(text.splitlines()):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("-"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        key_match = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*:", line)
+        if not key_match:
+            continue
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        key = key_match.group(1)
+        path = ".".join([item[1] for item in stack] + [key])
+        scalar = _YAML_SCALAR_LINE_RE.match(line)
+        if scalar is None:
+            stack.append((indent, key))
+            continue
+        value = scalar.group("value").strip()
+        if CONFIG_SECRET_KEY_RE.search(key) and value not in {"''", '""', "null", "~"}:
+            yield index, path, scalar
+
+
+def _mask_config_text(text: str) -> str:
+    lines = text.splitlines()
+    for index, _path, match in list(_yaml_secret_lines(text)):
+        lines[index] = f"{match.group('indent')}{match.group('key')}:{match.group('sep')}{MASK}{match.group('tail') or ''}"
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+def _unmask_config_text(new_text: str, current_text: str) -> str:
+    """Restore secrets the UI only saw masked, keyed by their YAML path."""
+    if MASK not in new_text:
+        return new_text
+    current = {path: match.group("value").strip() for _i, path, match in _yaml_secret_lines(current_text)}
+    lines = new_text.splitlines()
+    for index, path, match in list(_yaml_secret_lines(new_text)):
+        if match.group("value").strip() != MASK:
+            continue
+        if path not in current:
+            raise HTTPException(status_code=400, detail=f"Cannot restore masked secret for {path}; provide its value")
+        lines[index] = f"{match.group('indent')}{match.group('key')}:{match.group('sep')}{current[path]}{match.group('tail') or ''}"
+    restored = "\n".join(lines) + ("\n" if new_text.endswith("\n") else "")
+    if MASK in restored:
+        raise HTTPException(status_code=400, detail="Masked secret placeholders cannot be saved")
+    return restored
+
+
+def _quote_env_value(value: str) -> str:
+    if value == "" or re.fullmatch(r"[A-Za-z0-9_./:@+,=-]+", value):
+        return value
+    if "'" not in value:
+        return f"'{value}'"
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def _read_text(path: Path, default: str = "") -> str:
@@ -298,6 +380,10 @@ class ActionApprovalRequest(BaseModel):
 class ActionDenialRequest(BaseModel):
     conversation_id: str
     authorization_token: str
+
+
+class LoginRequest(BaseModel):
+    token: str
 
 
 class RestartRequest(BaseModel):
@@ -489,12 +575,19 @@ def _env_payload() -> dict[str, Any]:
 
 
 def _write_env(values: dict[str, str]) -> None:
-    current = dict(dotenv_values(ENV_PATH))
+    current = dict(dotenv_values(ENV_PATH, interpolate=False))
     for key, value in values.items():
-        if value == "••••••••":
+        if not isinstance(key, str) or not ENV_KEY_RE.fullmatch(key):
+            raise HTTPException(status_code=400, detail=f"Invalid environment variable name: {key!r}")
+        if key.upper() in FORBIDDEN_ENV_KEYS:
+            raise HTTPException(status_code=400, detail=f"{key} cannot be changed from the web interface")
+        if value == MASK:
             continue
+        value = "" if value is None else str(value)
+        if any(ch in value for ch in "\r\n\x00"):
+            raise HTTPException(status_code=400, detail=f"Value for {key} must be a single line")
         current[key] = value
-    lines = [f"{key}={value}" for key, value in current.items() if value is not None]
+    lines = [f"{key}={_quote_env_value(value)}" for key, value in current.items() if value is not None]
     ENV_PATH.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     load_dotenv(ENV_PATH, override=True)
     Config.reset()
@@ -551,9 +644,36 @@ def create_app(*, enable_scheduler: bool = True) -> FastAPI:
             "http://127.0.0.1:5173",
         ],
         allow_methods=["GET", "POST", "PUT", "DELETE"],
-        allow_headers=["content-type"],
+        allow_headers=["content-type", "authorization"],
         allow_credentials=False,
     )
+    # Added after CORS so it is the outermost layer: Host validation, CSRF
+    # origin checks and authentication run before any route or CORS handling.
+    app.middleware("http")(api_auth.security_middleware)
+    if api_auth.auth_disabled():
+        logger.warning("SecurityClaw API authentication is DISABLED (SECURITYCLAW_API_AUTH=disabled)")
+
+    @app.get("/api/auth/status")
+    async def auth_status(request: Request) -> dict[str, Any]:
+        return {
+            "auth_required": not api_auth.auth_disabled(),
+            "authenticated": api_auth.is_authenticated(request),
+        }
+
+    @app.post("/api/auth/login")
+    async def auth_login(request: Request, body: LoginRequest):
+        if not api_auth.token_matches(body.token.strip()):
+            await asyncio.sleep(0.5)
+            raise HTTPException(status_code=401, detail="Invalid access token")
+        response = JSONResponse({"status": "ok"})
+        api_auth.set_session_cookie(response, request)
+        return response
+
+    @app.post("/api/auth/logout")
+    async def auth_logout():
+        response = JSONResponse({"status": "ok"})
+        response.delete_cookie(api_auth.COOKIE_NAME, path="/")
+        return response
 
     @app.get("/api/status")
     async def status() -> dict[str, Any]:
@@ -662,7 +782,7 @@ def create_app(*, enable_scheduler: bool = True) -> FastAPI:
     @app.get("/api/config")
     async def config() -> dict[str, Any]:
         return {
-            "config_raw": _read_text(CONFIG_PATH, ""),
+            "config_raw": _mask_config_text(_read_text(CONFIG_PATH, "")),
             "config_fields": _config_fields_payload(),
             "env": _env_payload(),
             "required_env_vars": discover_skill_requirements(),
@@ -672,8 +792,14 @@ def create_app(*, enable_scheduler: bool = True) -> FastAPI:
 
     @app.put("/api/config")
     async def save_config(body: SaveConfigRequest) -> dict[str, str]:
-        yaml.safe_load(body.content or "{}")
-        CONFIG_PATH.write_text(body.content, encoding="utf-8")
+        content = _unmask_config_text(body.content or "", _read_text(CONFIG_PATH, ""))
+        try:
+            parsed = yaml.safe_load(content or "{}")
+        except yaml.YAMLError as exc:
+            raise HTTPException(status_code=400, detail="config.yaml is not valid YAML") from exc
+        if parsed is not None and not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail="config.yaml must contain a mapping")
+        CONFIG_PATH.write_text(content, encoding="utf-8")
         Config.reset()
         app.state.service.restart()
         return {"status": "ok"}
@@ -821,6 +947,7 @@ def create_app(*, enable_scheduler: bool = True) -> FastAPI:
     @app.post("/api/chat/stream")
     async def chat_stream(body: ChatRequest):
         conversation_id = body.conversation_id or str(uuid.uuid4())[:8]
+        _validate_conversation_id(conversation_id)
         add_user_message_to_history(conversation_id, body.message)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
@@ -939,6 +1066,7 @@ def create_app(*, enable_scheduler: bool = True) -> FastAPI:
 
     @app.post("/api/chat/guidance")
     async def chat_guidance(body: GuidanceRequest) -> dict[str, str]:
+        _validate_conversation_id(body.conversation_id)
         message = body.message.strip()
         if not message:
             raise HTTPException(status_code=400, detail="Guidance message is required")
@@ -988,9 +1116,25 @@ def _sse(event: str, payload: dict[str, Any]) -> str:
 app = create_app(enable_scheduler=os.getenv("SECURITYCLAW_API_ONLY") != "1")
 
 
-def run_service(host: str = "0.0.0.0", port: int = 7799, enable_scheduler: bool = True) -> None:
+def run_service(host: str = "127.0.0.1", port: int = 7799, enable_scheduler: bool = True) -> None:
+    if api_auth.auth_disabled() and not api_auth.is_loopback_host(host):
+        raise SystemExit(
+            "Refusing to start: SECURITYCLAW_API_AUTH=disabled is only allowed on a loopback bind (127.0.0.1)."
+        )
+    extra_hosts = api_auth.discover_bind_hosts(host)
+    if extra_hosts:
+        configured = [item for item in os.getenv("SECURITYCLAW_ALLOWED_HOSTS", "").split(",") if item.strip()]
+        os.environ["SECURITYCLAW_ALLOWED_HOSTS"] = ",".join(dict.fromkeys(configured + extra_hosts))
     os.environ["SECURITYCLAW_API_ONLY"] = "0" if enable_scheduler else "1"
     os.environ["SECURITYCLAW_API_PORT"] = str(port)
+    if not api_auth.auth_disabled():
+        token = api_auth.get_api_token()
+        display_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+        source = "SECURITYCLAW_API_TOKEN" if os.getenv("SECURITYCLAW_API_TOKEN") else str(api_auth.TOKEN_PATH)
+        print(f"SecurityClaw API token: stored in {source}")
+        # The token travels in the URL fragment, which browsers never send to
+        # the server, so it does not end up in access logs.
+        print(f"Open the UI with: http://{display_host}:{port}/#token={token}")
     uvicorn.run(
         create_app(enable_scheduler=enable_scheduler),
         host=host,

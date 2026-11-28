@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import ipaddress
 import re
 from typing import Optional
 from datetime import datetime
@@ -32,7 +33,7 @@ ALIENVAULT_KEY = os.getenv("ALIENVAULT_API_KEY", "")
 VIRUSTOTAL_URL = "https://www.virustotal.com/api/v3"
 VIRUSTOTAL_KEY = os.getenv("VIRUSTOTAL_API_KEY", "")
 
-OTX_ENTITY_PATHS = {"ip": "IPv4", "domain": "domain"}
+OTX_ENTITY_PATHS = {"ip": "IPv4", "ipv6": "IPv6", "domain": "domain"}
 VIRUSTOTAL_ENTITY_PATHS = {"ip": "ip_addresses", "domain": "domains"}
 
 TALOS_URL = "https://api.amp.cisco.com/v1"
@@ -75,6 +76,13 @@ def get_ip_reputation(ip: str) -> dict:
         logger.warning(f"[reputation_intel] Invalid IP format: {ip}")
         return result
 
+    # Never disclose internal topology (RFC1918, loopback, link-local, CGNAT,
+    # documentation ranges...) to third-party reputation services.
+    if not ipaddress.ip_address(ip).is_global:
+        result["combined_risk"] = "NOT_APPLICABLE"
+        result["skipped_reason"] = "non_public_ip"
+        return result
+
     # Try AbuseIPDB
     if _runtime_key("ABUSEIPDB_API_KEY", ABUSEIPDB_KEY):
         try:
@@ -88,7 +96,7 @@ def get_ip_reputation(ip: str) -> dict:
     # Try AlienVault OTX
     if _runtime_key("ALIENVAULT_API_KEY", ALIENVAULT_KEY):
         try:
-            alien_data = _query_alienvault(ip, "ip")
+            alien_data = _query_alienvault(ip, "ipv6" if ":" in ip else "ip")
             if alien_data:
                 result["alienvault"] = alien_data
                 result["queries"].append("alienvault")
@@ -327,12 +335,12 @@ def _query_virustotal(entity: str, entity_type: str) -> dict:
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _is_valid_ip(ip: str) -> bool:
-    """Validate IPv4 address format."""
-    pattern = r"^(?:\d{1,3}\.){3}\d{1,3}$"
-    if not re.match(pattern, ip):
+    """Validate an IPv4 or IPv6 address."""
+    try:
+        ipaddress.ip_address(str(ip).strip())
+    except ValueError:
         return False
-    parts = ip.split(".")
-    return all(0 <= int(p) <= 255 for p in parts)
+    return True
 
 
 def _is_valid_domain(domain: str) -> bool:

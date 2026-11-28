@@ -4345,16 +4345,34 @@ def _ensure_conversations_dir():
     CONVERSATIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _conversation_file(conversation_id: str) -> Path:
+    """Map a conversation id to its file, refusing anything outside the store."""
+    if not isinstance(conversation_id, str) or not _CONVERSATION_ID_RE.fullmatch(conversation_id):
+        raise ValueError(f"Invalid conversation id: {conversation_id!r}")
+    base = CONVERSATIONS_DIR.resolve()
+    conv_file = (base / f"{conversation_id}.json").resolve()
+    if not conv_file.is_relative_to(base):
+        raise ValueError(f"Invalid conversation id: {conversation_id!r}")
+    return conv_file
+
+
 def load_conversation_history(conversation_id: str) -> list[dict]:
     """Load conversation history from disk."""
     _ensure_conversations_dir()
-    conv_file = CONVERSATIONS_DIR / f"{conversation_id}.json"
+    try:
+        conv_file = _conversation_file(conversation_id)
+    except ValueError as exc:
+        logger.warning("Refusing to load conversation: %s", exc)
+        return []
     
     if not conv_file.exists():
         return []
     
     try:
-        with open(conv_file, "r") as f:
+        with open(conv_file, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception as e:
         logger.error("Failed to load conversation %s: %s", conversation_id, e)
@@ -4364,10 +4382,10 @@ def load_conversation_history(conversation_id: str) -> list[dict]:
 def save_conversation_history(conversation_id: str, history: list[dict]) -> None:
     """Save conversation history to disk."""
     _ensure_conversations_dir()
-    conv_file = CONVERSATIONS_DIR / f"{conversation_id}.json"
+    conv_file = _conversation_file(conversation_id)
     
     try:
-        with open(conv_file, "w") as f:
+        with open(conv_file, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
     except Exception as e:
         logger.error("Failed to save conversation %s: %s", conversation_id, e)

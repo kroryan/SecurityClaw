@@ -156,7 +156,7 @@ def onboard():
     db_port = Prompt.ask("Database port", default="9200")
 
     use_ssl = Confirm.ask("Use SSL/TLS?", default=False)
-    verify_certs = Confirm.ask("Verify SSL certificates?", default=False) if use_ssl else False
+    verify_certs = Confirm.ask("Verify SSL certificates? (recommended)", default=True) if use_ssl else False
 
     has_auth = Confirm.ask("Require authentication?", default=False)
     db_user = ""
@@ -336,7 +336,7 @@ def run():
 
 
 @cli.command()
-@click.option("--host", default="0.0.0.0", show_default=True, help="Host interface for the web service")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Host interface for the web service (use 0.0.0.0 only behind a firewall)")
 @click.option("--port", default=7799, show_default=True, type=int, help="Port for the web service")
 @click.option("--api-only", is_flag=True, help="Serve the API/UI without running scheduled skills")
 def service(host: str, port: int, api_only: bool):
@@ -348,6 +348,7 @@ def service(host: str, port: int, api_only: bool):
         console.print("\n[bold yellow]⚠  SECURITY WARNING[/]")
         console.print("[yellow]The API is binding to 0.0.0.0 (all network interfaces).[/]")
         console.print("[yellow]Ensure your firewall restricts access to trusted IPs only.[/]")
+        console.print("[yellow]The API still requires the access token, but the endpoint-response skill can change this host's firewall and processes.[/]")
         console.print("[yellow]For local-only access, use: [cyan]--host 127.0.0.1[/][/]\n")
 
     console.print(f"[green]Starting SecurityClaw service at {host}:{port}...[/]")

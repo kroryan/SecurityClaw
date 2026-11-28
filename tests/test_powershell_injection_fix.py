@@ -3,7 +3,7 @@
 These tests validate:
 1. _validate_limit rejects non-integer and non-positive values
 2. PowerShell command strings use parameterized arguments, not string interpolation
-3. The _execute function in endpoint_response uses param($ip) for neighbor deletion
+3. endpoint_response passes neighbor/firewall values to PowerShell via environment variables
 """
 
 from __future__ import annotations
@@ -145,37 +145,35 @@ def test_security_posture_powershell_uses_safe_limit(monkeypatch):
 
 
 def test_endpoint_response_neighbor_eviction_uses_parameterized_powershell(monkeypatch):
-    """The _execute function for delete_neighbor_entry on Windows must use
-    param($ip) parameter binding, not string interpolation of the IP."""
+    """Windows neighbor eviction must pass the IP to PowerShell through the
+    child environment, never by interpolating it into the script text.
+
+    (A previous version used ``-Command "param($ip) ..." -ip <ip>``; with
+    ``-Command`` PowerShell appends trailing arguments to the script text, so
+    ``$ip`` was always empty and the action never worked.)"""
     monkeypatch.setattr(endpoint_response, "platform_name", lambda: "windows")
-    captured_args = []
+    captured = []
 
     def fake_subprocess_run(args, **kwargs):
-        captured_args.append(args)
-        return subprocess.CompletedProcess(args, 0, "{}", "")
+        captured.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr(endpoint_response.subprocess, "run", fake_subprocess_run)
 
-    # Call _execute directly with a crafted IP that would break string interpolation
     result = endpoint_response._execute("delete_neighbor_entry", {
         "ip": "192.0.2.1",
-        "interface": "eth0",
+        "interface": "Ethernet",
     })
 
     assert result["status"] == "ok"
-    assert len(captured_args) == 1
-    cmd = captured_args[0]
-
-    # The command must use param($ip) parameter binding, not f-string interpolation
-    assert "param($ip)" in cmd[4], (
-        f"Expected param($ip) in PowerShell command, got: {cmd[4]}"
-    )
-    # The IP must be passed as a separate argument, not embedded in the script
-    assert "-ip" in cmd, f"Expected -ip argument in command, got: {cmd}"
-    ip_index = cmd.index("-ip")
-    assert cmd[ip_index + 1] == "192.0.2.1", (
-        f"Expected IP as separate argument, got: {cmd}"
-    )
+    assert len(captured) == 1
+    cmd, kwargs = captured[0]
+    script = cmd[cmd.index("-Command") + 1]
+    assert cmd[-1] == script, "nothing may follow the script on the command line"
+    assert "192.0.2.1" not in " ".join(cmd)
+    assert "$env:SC_TARGET_IP" in script
+    assert kwargs["env"]["SC_TARGET_IP"] == "192.0.2.1"
+    assert kwargs["env"]["SC_INTERFACE"] == "Ethernet"
 
 
 def test_endpoint_response_neighbor_eviction_rejects_crafted_ip_via_arguments(monkeypatch):
